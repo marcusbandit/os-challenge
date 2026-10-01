@@ -1,2 +1,8 @@
 .vagrant
 .DS_Store
+
+arm64/
+x86_64/
+.cproject
+.project
+program
