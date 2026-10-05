@@ -1,8 +1,19 @@
+# editor files
+.vscode/
+
+# vagrant setup
+bootstrap.sh
+
+# other local files
 .vagrant
 .DS_Store
-
 arm64/
 x86_64/
+
+# eclipse files
 .cproject
 .project
+
+# object/build files
+*.o
 program
