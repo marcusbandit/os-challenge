@@ -12,6 +12,8 @@ program: $(OBJECTS)
 
 clean:
 	rm -f $(OBJECTS) program
-
-run: program
+build: 
+	make clean
+	make program
+run: 
 	./program
