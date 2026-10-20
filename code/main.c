@@ -16,6 +16,10 @@
 
 uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     int answer = -1;
+
+    // if start is set to 0, it breaks, it appears to be the provided packet senders fault.
+    printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
+
         for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
             uint8_t brute_hash[32];
             char brute_message[32];
@@ -68,7 +72,7 @@ int main(void) {
         return 1;
     }
 
-    if (listen(server_fd, 10) < 0) {
+    if (listen(server_fd, 500) < 0) {
         perror("listen");
         close(server_fd);
         return 1;
@@ -99,8 +103,8 @@ int main(void) {
             // Send the 8-byte response
             if (send(client_fd, &answer_be, sizeof(answer_be), 0) < 0) {
                 perror("send");
-                close(client_fd);
             }
+            close(client_fd);
         }   
     }
     close(client_fd);
