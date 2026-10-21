@@ -21,6 +21,7 @@
 
 #define REQUEST_BYTES 49
 #define CACHE_SIZE 65536
+#define CHUNK_SIZE (1u << 20)
 
 typedef struct {
     bool used;
@@ -60,10 +61,13 @@ static void cache_insert(const uint8_t *hash, uint64_t answer_be) {
 
 typedef struct job {
     uint8_t hash[32];
-    uint64_t start;
     uint64_t end;
+    uint64_t next;
     uint8_t priority;
     uint64_t seq;
+    int running;
+    bool found;
+    uint64_t answer;
     int fd;
     struct job *next_job;
 } job;
@@ -81,18 +85,6 @@ static void send_answer(int fd, uint64_t answer_be) {
     close(fd);
 }
 
-static uint64_t reverse_hashing_function(const uint8_t *hash, uint64_t start, uint64_t end) {
-    for (uint64_t i = start; i < end; i++) {
-        uint8_t brute_hash[32];
-        uint64_t candidate_le = htole64(i);
-        lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
-        if (memcmp(brute_hash, hash, sizeof(brute_hash)) == 0) {
-            return htobe64(i);
-        }
-    }
-    return htobe64(0);
-}
-
 static bool more_urgent(const job *a, const job *b) {
     if (a->priority != b->priority) {
         return a->priority > b->priority;
@@ -103,7 +95,7 @@ static bool more_urgent(const job *a, const job *b) {
 static job *pick_job(void) {
     job *best = NULL;
     for (job *j = jobs; j != NULL; j = j->next_job) {
-        if ((best == NULL || more_urgent(j, best))) {
+        if (!j->found && j->next < j->end && (best == NULL || more_urgent(j, best))) {
             best = j;
         }
     }
@@ -127,13 +119,44 @@ static void *worker(void *arg) {
         while ((j = pick_job()) == NULL) {
             pthread_cond_wait(&jobs_cond, &jobs_lock);
         }
-        remove_job(j);
+        uint64_t from = j->next;
+        uint64_t to = (j->end - from > CHUNK_SIZE) ? from + CHUNK_SIZE : j->end;
+        j->next = to;
+        j->running++;
         pthread_mutex_unlock(&jobs_lock);
 
-        uint64_t answer_be = reverse_hashing_function(j->hash, j->start, j->end);
-        cache_insert(j->hash, answer_be);
-        send_answer(j->fd, answer_be);
-        free(j);
+        bool hit = false;
+        uint64_t answer = 0;
+        for (uint64_t i = from; i < to; i++) {
+            uint8_t brute_hash[32];
+            uint64_t candidate_le = htole64(i);
+            lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
+            if (memcmp(brute_hash, j->hash, sizeof(brute_hash)) == 0) {
+                hit = true;
+                answer = i;
+                break;
+            }
+        }
+
+        pthread_mutex_lock(&jobs_lock);
+        if (hit) {
+            j->answer = answer;
+            j->found = true;
+        }
+        j->running--;
+        // last worker out sends the answer
+        bool finished = (j->found || j->next >= j->end) && j->running == 0;
+        if (finished) {
+            remove_job(j);
+        }
+        pthread_mutex_unlock(&jobs_lock);
+
+        if (finished) {
+            uint64_t answer_be = htobe64(j->found ? j->answer : 0);
+            cache_insert(j->hash, answer_be);
+            send_answer(j->fd, answer_be);
+            free(j);
+        }
     }
     return NULL;
 }
@@ -151,7 +174,7 @@ static void submit_request(int client_fd, const easy_packet *packet) {
         return;
     }
     memcpy(j->hash, packet->hash, 32);
-    j->start = packet->start;
+    j->next = packet->start;
     j->end = packet->end;
     j->priority = packet->priority;
     j->fd = client_fd;
