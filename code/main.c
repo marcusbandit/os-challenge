@@ -18,7 +18,7 @@
 #include "sample_packet_provider.h"
 
 #define REQUEST_BYTES 49
-#define CACHE_SIZE 1024
+#define CACHE_SIZE 65536
 
 typedef struct {
     bool used;
