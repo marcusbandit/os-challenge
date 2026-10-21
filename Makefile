@@ -1,5 +1,5 @@
 # Tell gcc where to look for .h files
-CFLAGS = -O3 -Wall -Wextra -I. -Iheaders
+CFLAGS = -O3 -Wall -Wextra -pthread -I. -Iheaders
 
 # These are all the .c files we want to compile
 SOURCES = $(wildcard code/*.c)
@@ -8,7 +8,7 @@ SOURCES = $(wildcard code/*.c)
 OBJECTS = $(SOURCES:.c=.o)
 
 server: $(OBJECTS)
-	gcc $(OBJECTS) -o server
+	gcc -pthread $(OBJECTS) -o server
 
 clean:
 	rm -f $(OBJECTS) server
