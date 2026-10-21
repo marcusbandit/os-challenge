@@ -69,7 +69,8 @@ typedef struct job {
     int running;
     atomic_bool found;
     uint64_t answer;
-    int fd;
+    int *fds;
+    int nfds;
     struct job *next_job;
 } job;
 
@@ -159,7 +160,10 @@ static void *worker(void *arg) {
         if (finished) {
             uint64_t answer_be = htobe64(atomic_load(&j->found) ? j->answer : 0);
             cache_insert(j->hash, answer_be);
-            send_answer(j->fd, answer_be);
+            for (int k = 0; k < j->nfds; k++) {
+                send_answer(j->fds[k], answer_be);
+            }
+            free(j->fds);
             free(j);
         }
     }
@@ -173,8 +177,29 @@ static void submit_request(int client_fd, const easy_packet *packet) {
         return;
     }
 
+    pthread_mutex_lock(&jobs_lock);
+    for (job *j = jobs; j != NULL; j = j->next_job) {
+        if (memcmp(j->hash, packet->hash, 32) == 0) {
+            int *fds = realloc(j->fds, (j->nfds + 1) * sizeof(int));
+            if (fds == NULL) {
+                break;
+            }
+            j->fds = fds;
+            j->fds[j->nfds++] = client_fd;
+            if (packet->priority > j->priority) {
+                j->priority = packet->priority;
+            }
+            pthread_mutex_unlock(&jobs_lock);
+            return;
+        }
+    }
+
     job *j = calloc(1, sizeof(*j));
-    if (j == NULL) {
+    int *fds = malloc(sizeof(int));
+    if (j == NULL || fds == NULL) {
+        pthread_mutex_unlock(&jobs_lock);
+        free(j);
+        free(fds);
         close(client_fd);
         return;
     }
@@ -182,10 +207,11 @@ static void submit_request(int client_fd, const easy_packet *packet) {
     j->next = packet->start;
     j->end = packet->end;
     j->priority = packet->priority;
-    j->fd = client_fd;
-
-    pthread_mutex_lock(&jobs_lock);
     j->seq = next_seq++;
+    atomic_init(&j->found, false);
+    j->fds = fds;
+    j->fds[0] = client_fd;
+    j->nfds = 1;
     j->next_job = jobs;
     jobs = j;
     pthread_cond_broadcast(&jobs_cond);
