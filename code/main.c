@@ -1,5 +1,7 @@
+#define _GNU_SOURCE
 #include <inttypes.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,65 +58,101 @@ static void cache_insert(const uint8_t *hash, uint64_t answer_be) {
     pthread_mutex_unlock(&cache_lock);
 }
 
-uint64_t reverse_hashing_function(easy_packet *easy_packet) {
-    bool found = false;
-    uint64_t answer = 0;
+typedef struct job {
+    uint8_t hash[32];
+    uint64_t start;
+    uint64_t end;
+    uint64_t seq;
+    int fd;
+    struct job *next_job;
+} job;
 
-    for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
-        uint8_t brute_hash[32];
+static job *jobs = NULL;
+static uint64_t next_seq = 0;
+static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 
-        uint64_t candidate_le = htole64(i);
-        lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
-        if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
-            answer = i;
-            found = true;
-            break;
-        }
-    }
-
-    uint64_t answer_be;
-    if (!found) {
-        answer_be = htobe64(0); // submit a guess of 0 since we failed.
-    } else {
-        answer_be = htobe64(answer);
-    }
-    return answer_be;
-}
-
-static void *handle_client(void *arg) {
-    int client_fd = (int)(intptr_t)arg;
-    uint8_t request_packet[REQUEST_BYTES];
-
-    ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
-    if (n != REQUEST_BYTES) {
-        if (n < 0) {
-            perror("recv");
-        } else {
-            fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, REQUEST_BYTES);
-        }
-        close(client_fd);
-        return NULL;
-    }
-
-    easy_packet *packet = easy_packet_create(request_packet);
-    if (packet == NULL) {
-        close(client_fd);
-        return NULL;
-    }
-
-    uint64_t answer_be;
-    if (!cache_lookup(packet->hash, &answer_be)) {
-        answer_be = reverse_hashing_function(packet);
-        cache_insert(packet->hash, answer_be);
-    }
-    free(packet);
-
+static void send_answer(int fd, uint64_t answer_be) {
     // client might be gone already, don't die on SIGPIPE
-    if (send(client_fd, &answer_be, sizeof(answer_be), MSG_NOSIGNAL) < 0) {
+    if (send(fd, &answer_be, sizeof(answer_be), MSG_NOSIGNAL) < 0) {
         perror("send");
     }
-    close(client_fd);
+    close(fd);
+}
+
+static uint64_t reverse_hashing_function(const uint8_t *hash, uint64_t start, uint64_t end) {
+    for (uint64_t i = start; i < end; i++) {
+        uint8_t brute_hash[32];
+        uint64_t candidate_le = htole64(i);
+        lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
+        if (memcmp(brute_hash, hash, sizeof(brute_hash)) == 0) {
+            return htobe64(i);
+        }
+    }
+    return htobe64(0);
+}
+
+static job *pick_job(void) {
+    job *best = NULL;
+    for (job *j = jobs; j != NULL; j = j->next_job) {
+        if ((best == NULL || j->seq < best->seq)) {
+            best = j;
+        }
+    }
+    return best;
+}
+
+static void remove_job(job *target) {
+    for (job **link = &jobs; *link != NULL; link = &(*link)->next_job) {
+        if (*link == target) {
+            *link = target->next_job;
+            return;
+        }
+    }
+}
+
+static void *worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&jobs_lock);
+        job *j;
+        while ((j = pick_job()) == NULL) {
+            pthread_cond_wait(&jobs_cond, &jobs_lock);
+        }
+        remove_job(j);
+        pthread_mutex_unlock(&jobs_lock);
+
+        uint64_t answer_be = reverse_hashing_function(j->hash, j->start, j->end);
+        cache_insert(j->hash, answer_be);
+        send_answer(j->fd, answer_be);
+        free(j);
+    }
     return NULL;
+}
+
+static void submit_request(int client_fd, const easy_packet *packet) {
+    uint64_t answer_be;
+    if (cache_lookup(packet->hash, &answer_be)) {
+        send_answer(client_fd, answer_be);
+        return;
+    }
+
+    job *j = calloc(1, sizeof(*j));
+    if (j == NULL) {
+        close(client_fd);
+        return;
+    }
+    memcpy(j->hash, packet->hash, 32);
+    j->start = packet->start;
+    j->end = packet->end;
+    j->fd = client_fd;
+
+    pthread_mutex_lock(&jobs_lock);
+    j->seq = next_seq++;
+    j->next_job = jobs;
+    jobs = j;
+    pthread_cond_broadcast(&jobs_cond);
+    pthread_mutex_unlock(&jobs_lock);
 }
 
 int main(int argc, char *argv[]) {
@@ -167,6 +205,20 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
+    cpu_set_t allowed;
+    int cpus = 1;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        cpus = CPU_COUNT(&allowed);
+    }
+    for (int k = 0; k < cpus; k++) {
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, worker, NULL) != 0) {
+            perror("pthread_create");
+            return 1;
+        }
+        pthread_detach(thread);
+    }
+
     while (1 == 1) {
         int client_fd = accept(server_fd, NULL, NULL);
         if (client_fd < 0) {
@@ -174,13 +226,25 @@ int main(int argc, char *argv[]) {
             continue;
         }
 
-        pthread_t thread;
-        if (pthread_create(&thread, NULL, handle_client, (void *)(intptr_t)client_fd) != 0) {
-            perror("pthread_create");
+        uint8_t request_packet[REQUEST_BYTES];
+        ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
+        if (n != REQUEST_BYTES) {
+            if (n < 0) {
+                perror("recv");
+            } else {
+                fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, REQUEST_BYTES);
+            }
             close(client_fd);
             continue;
         }
-        pthread_detach(thread);
+
+        easy_packet *packet = easy_packet_create(request_packet);
+        if (packet == NULL) {
+            close(client_fd);
+            continue;
+        }
+        submit_request(client_fd, packet);
+        free(packet);
     }
     close(server_fd);
 
