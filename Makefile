@@ -7,13 +7,13 @@ SOURCES = $(wildcard code/*.c)
 # Turn the .c filenames into .o filenames
 OBJECTS = $(SOURCES:.c=.o)
 
-program: $(OBJECTS)
-	gcc $(OBJECTS) -o program
+server: $(OBJECTS)
+	gcc $(OBJECTS) -o server
 
 clean:
-	rm -f $(OBJECTS) program
+	rm -f $(OBJECTS) server
 build: 
 	make clean
-	make program
+	make server
 run: 
-	./program
+	./server

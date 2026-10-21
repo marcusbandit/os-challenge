@@ -17,3 +17,4 @@ x86_64/
 # object/build files
 *.o
 program
+server
