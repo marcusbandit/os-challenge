@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,6 +27,7 @@ typedef struct {
 } cache_entry;
 
 static cache_entry answer_cache[CACHE_SIZE];
+static pthread_mutex_t cache_lock = PTHREAD_MUTEX_INITIALIZER;
 
 static unsigned cache_slot(const uint8_t *hash) {
     uint32_t key;
@@ -35,18 +37,23 @@ static unsigned cache_slot(const uint8_t *hash) {
 
 static bool cache_lookup(const uint8_t *hash, uint64_t *answer_be) {
     unsigned slot = cache_slot(hash);
+    bool hit = false;
+    pthread_mutex_lock(&cache_lock);
     if (answer_cache[slot].used && memcmp(answer_cache[slot].hash, hash, 32) == 0) {
         *answer_be = answer_cache[slot].answer_be;
-        return true;
+        hit = true;
     }
-    return false;
+    pthread_mutex_unlock(&cache_lock);
+    return hit;
 }
 
 static void cache_insert(const uint8_t *hash, uint64_t answer_be) {
     unsigned slot = cache_slot(hash);
+    pthread_mutex_lock(&cache_lock);
     answer_cache[slot].used = true;
     memcpy(answer_cache[slot].hash, hash, 32);
     answer_cache[slot].answer_be = answer_be;
+    pthread_mutex_unlock(&cache_lock);
 }
 
 uint64_t reverse_hashing_function(easy_packet *easy_packet) {
@@ -74,6 +81,42 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     return answer_be;
 }
 
+static void *handle_client(void *arg) {
+    int client_fd = (int)(intptr_t)arg;
+    uint8_t request_packet[REQUEST_BYTES];
+
+    ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
+    if (n != REQUEST_BYTES) {
+        if (n < 0) {
+            perror("recv");
+        } else {
+            fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, REQUEST_BYTES);
+        }
+        close(client_fd);
+        return NULL;
+    }
+
+    easy_packet *packet = easy_packet_create(request_packet);
+    if (packet == NULL) {
+        close(client_fd);
+        return NULL;
+    }
+
+    uint64_t answer_be;
+    if (!cache_lookup(packet->hash, &answer_be)) {
+        answer_be = reverse_hashing_function(packet);
+        cache_insert(packet->hash, answer_be);
+    }
+    free(packet);
+
+    // client might be gone already, don't die on SIGPIPE
+    if (send(client_fd, &answer_be, sizeof(answer_be), MSG_NOSIGNAL) < 0) {
+        perror("send");
+    }
+    close(client_fd);
+    return NULL;
+}
+
 int main(int argc, char *argv[]) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <port>\n", argv[0]);
@@ -85,8 +128,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    uint8_t request_packet[REQUEST_BYTES];
-
     // one open socket per waiting client, so 1024 isn't enough
     struct rlimit files;
     if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < files.rlim_max) {
@@ -97,8 +138,7 @@ int main(int argc, char *argv[]) {
     }
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    int client_fd;
-    
+
     // if file descriptor is negative, socket creation failed somehow.
     if (server_fd < 0) {
         perror("socket");
@@ -127,46 +167,21 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Wait for a client to connect
     while (1 == 1) {
-        client_fd = accept(server_fd, NULL, NULL);
-    
+        int client_fd = accept(server_fd, NULL, NULL);
         if (client_fd < 0) {
             perror("accept");
             continue;
         }
 
-        // Receive data from the connected client
-        ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
-        if (n != REQUEST_BYTES) {
-            if (n < 0) {
-                perror("recv");
-            } else {
-                fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, REQUEST_BYTES);
-            }
+        pthread_t thread;
+        if (pthread_create(&thread, NULL, handle_client, (void *)(intptr_t)client_fd) != 0) {
+            perror("pthread_create");
             close(client_fd);
-        } else {
-            easy_packet *packet_aaa = easy_packet_create(request_packet);
-            if (packet_aaa == NULL) {
-                close(client_fd);
-                continue;
-            }
-
-            uint64_t answer_be;
-            if (!cache_lookup(packet_aaa->hash, &answer_be)) {
-                answer_be = reverse_hashing_function(packet_aaa);
-                cache_insert(packet_aaa->hash, answer_be);
-            }
-            free(packet_aaa);
-
-            // Send the 8-byte response
-            if (send(client_fd, &answer_be, sizeof(answer_be), MSG_NOSIGNAL) < 0) {
-                perror("send");
-            }
-            close(client_fd);
-        }   
+            continue;
+        }
+        pthread_detach(thread);
     }
-    close(client_fd);
     close(server_fd);
 
     return 0;
