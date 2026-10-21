@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <sys/resource.h>
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -57,6 +58,15 @@ int main(int argc, char *argv[]) {
 
     uint8_t request_packet[request_bytes];
     //char response_packet[response_bytes];
+
+    // one open socket per waiting client, so 1024 isn't enough
+    struct rlimit files;
+    if (getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur < files.rlim_max) {
+        files.rlim_cur = files.rlim_max;
+        if (setrlimit(RLIMIT_NOFILE, &files) != 0) {
+            perror("setrlimit");
+        }
+    }
 
     int server_fd = socket(AF_INET, SOCK_STREAM, 0);
     int client_fd;
