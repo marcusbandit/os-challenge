@@ -109,6 +109,10 @@ int main(int argc, char *argv[]) {
             close(client_fd);
         } else {
             easy_packet *packet_aaa = easy_packet_create(request_packet);
+            if (packet_aaa == NULL) {
+                close(client_fd);
+                continue;
+            }
 
             uint64_t answer_be = reverse_hashing_function(packet_aaa);
             free(packet_aaa);
