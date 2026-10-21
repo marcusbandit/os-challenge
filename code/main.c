@@ -85,8 +85,13 @@ int main(void) {
 
         // Receive data from the connected client
         ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
-        if (n < 0) {
-            perror("recv");
+        if (n != request_bytes) {
+            if (n < 0) {
+                perror("recv");
+            } else {
+                fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, request_bytes);
+            }
+            close(client_fd);
         } else {
             easy_packet *packet_aaa = easy_packet_create(request_packet);
 
