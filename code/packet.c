@@ -24,7 +24,7 @@ easy_packet *easy_packet_create(uint8_t *_packet) {
     for (int i = 40; i < 48; i++)
         printf("%02x ", _packet[i]);
     printf("\n");*/
-
+    //uint256_t a;
     uint8_t hash[32];
     uint64_t start;
     uint64_t end;
