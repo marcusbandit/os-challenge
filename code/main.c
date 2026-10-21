@@ -1,4 +1,5 @@
 #include <inttypes.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,7 +16,8 @@
 #include "sample_packet_provider.h"
 
 uint64_t reverse_hashing_function(easy_packet *easy_packet) {
-    int answer = -1;
+    bool found = false;
+    uint64_t answer = 0;
 
     // if start is set to 0, it breaks, it appears to be the provided packet senders fault.
     printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
@@ -29,13 +31,14 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
             lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
             if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
                 answer = i;
+                found = true;
                 printf("success, message is: %s\n", brute_message);
                 break;
             }
         }
 
         uint64_t answer_be;
-        if (answer == -1) {
+        if (!found) {
             printf("No matching message found in the given range.\n");
             answer_be = htobe64(0); // submit a guess of 0 since we failed.
         } else {
