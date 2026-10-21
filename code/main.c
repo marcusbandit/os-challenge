@@ -91,6 +91,7 @@ int main(void) {
             easy_packet *packet_aaa = easy_packet_create(request_packet);
 
             uint64_t answer_be = reverse_hashing_function(packet_aaa);
+            free(packet_aaa);
 
             // Send the 8-byte response
             if (send(client_fd, &answer_be, sizeof(answer_be), 0) < 0) {
