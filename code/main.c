@@ -80,7 +80,6 @@ int main(void) {
     
         if (client_fd < 0) {
             perror("accept");
-            close(server_fd);
             continue;
         }
 
