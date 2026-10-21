@@ -19,9 +19,6 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     bool found = false;
     uint64_t answer = 0;
 
-    // if start is set to 0, it breaks, it appears to be the provided packet senders fault.
-    printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
-
         for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
             uint8_t brute_hash[32];
 
@@ -30,15 +27,12 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
             if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
                 answer = i;
                 found = true;
-                printf("success, message is: %" PRIu64 "\n", i);
-
                 break;
             }
         }
 
         uint64_t answer_be;
         if (!found) {
-            printf("No matching message found in the given range.\n");
             answer_be = htobe64(0); // submit a guess of 0 since we failed.
         } else {
             answer_be = htobe64(answer);
@@ -95,9 +89,6 @@ int main(void) {
         if (n < 0) {
             perror("recv");
         } else {
-            
-            printf("Received %zd bytes from client\n", n);
-
             easy_packet *packet_aaa = easy_packet_create(request_packet);
 
             uint64_t answer_be = reverse_hashing_function(packet_aaa);
