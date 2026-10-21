@@ -16,6 +16,38 @@
 #include "packet.h"
 #include "sample_packet_provider.h"
 
+#define CACHE_SIZE 1024
+
+typedef struct {
+    bool used;
+    uint8_t hash[32];
+    uint64_t answer_be;
+} cache_entry;
+
+static cache_entry answer_cache[CACHE_SIZE];
+
+static unsigned cache_slot(const uint8_t *hash) {
+    uint32_t key;
+    memcpy(&key, hash, sizeof(key));
+    return key % CACHE_SIZE;
+}
+
+static bool cache_lookup(const uint8_t *hash, uint64_t *answer_be) {
+    unsigned slot = cache_slot(hash);
+    if (answer_cache[slot].used && memcmp(answer_cache[slot].hash, hash, 32) == 0) {
+        *answer_be = answer_cache[slot].answer_be;
+        return true;
+    }
+    return false;
+}
+
+static void cache_insert(const uint8_t *hash, uint64_t answer_be) {
+    unsigned slot = cache_slot(hash);
+    answer_cache[slot].used = true;
+    memcpy(answer_cache[slot].hash, hash, 32);
+    answer_cache[slot].answer_be = answer_be;
+}
+
 uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     bool found = false;
     uint64_t answer = 0;
@@ -124,7 +156,11 @@ int main(int argc, char *argv[]) {
                 continue;
             }
 
-            uint64_t answer_be = reverse_hashing_function(packet_aaa);
+            uint64_t answer_be;
+            if (!cache_lookup(packet_aaa->hash, &answer_be)) {
+                answer_be = reverse_hashing_function(packet_aaa);
+                cache_insert(packet_aaa->hash, answer_be);
+            }
             free(packet_aaa);
 
             // Send the 8-byte response
