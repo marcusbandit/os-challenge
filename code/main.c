@@ -2,6 +2,7 @@
 #include <inttypes.h>
 #include <pthread.h>
 #include <sched.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -66,7 +67,7 @@ typedef struct job {
     uint8_t priority;
     uint64_t seq;
     int running;
-    bool found;
+    atomic_bool found;
     uint64_t answer;
     int fd;
     struct job *next_job;
@@ -95,7 +96,7 @@ static bool more_urgent(const job *a, const job *b) {
 static job *pick_job(void) {
     job *best = NULL;
     for (job *j = jobs; j != NULL; j = j->next_job) {
-        if (!j->found && j->next < j->end && (best == NULL || more_urgent(j, best))) {
+        if (!atomic_load(&j->found) && j->next < j->end && (best == NULL || more_urgent(j, best))) {
             best = j;
         }
     }
@@ -128,6 +129,10 @@ static void *worker(void *arg) {
         bool hit = false;
         uint64_t answer = 0;
         for (uint64_t i = from; i < to; i++) {
+            // someone else may have found it already
+            if ((i & 1023) == 0 && atomic_load_explicit(&j->found, memory_order_relaxed)) {
+                break;
+            }
             uint8_t brute_hash[32];
             uint64_t candidate_le = htole64(i);
             lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
@@ -141,18 +146,18 @@ static void *worker(void *arg) {
         pthread_mutex_lock(&jobs_lock);
         if (hit) {
             j->answer = answer;
-            j->found = true;
+            atomic_store(&j->found, true);
         }
         j->running--;
         // last worker out sends the answer
-        bool finished = (j->found || j->next >= j->end) && j->running == 0;
+        bool finished = (atomic_load(&j->found) || j->next >= j->end) && j->running == 0;
         if (finished) {
             remove_job(j);
         }
         pthread_mutex_unlock(&jobs_lock);
 
         if (finished) {
-            uint64_t answer_be = htobe64(j->found ? j->answer : 0);
+            uint64_t answer_be = htobe64(atomic_load(&j->found) ? j->answer : 0);
             cache_insert(j->hash, answer_be);
             send_answer(j->fd, answer_be);
             free(j);
