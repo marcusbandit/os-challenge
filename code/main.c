@@ -24,15 +24,14 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
 
         for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
             uint8_t brute_hash[32];
-            char brute_message[32];
-            sprintf(brute_message, "%d", (int)i);
 
             uint64_t candidate_le = htole64(i);
             lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
             if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
                 answer = i;
                 found = true;
-                printf("success, message is: %s\n", brute_message);
+                printf("success, message is: %" PRIu64 "\n", i);
+
                 break;
             }
         }
