@@ -99,7 +99,7 @@ int main(void) {
             free(packet_aaa);
 
             // Send the 8-byte response
-            if (send(client_fd, &answer_be, sizeof(answer_be), 0) < 0) {
+            if (send(client_fd, &answer_be, sizeof(answer_be), MSG_NOSIGNAL) < 0) {
                 perror("send");
             }
             close(client_fd);
