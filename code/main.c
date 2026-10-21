@@ -16,6 +16,7 @@
 #include "packet.h"
 #include "sample_packet_provider.h"
 
+#define REQUEST_BYTES 49
 #define CACHE_SIZE 1024
 
 typedef struct {
@@ -84,12 +85,7 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // the goal here is to first recieve a single request and return some data and have the tcp close.
-    int request_bytes = 49;
-    //int response_bytes = 8;
-
-    uint8_t request_packet[request_bytes];
-    //char response_packet[response_bytes];
+    uint8_t request_packet[REQUEST_BYTES];
 
     // one open socket per waiting client, so 1024 isn't enough
     struct rlimit files;
@@ -142,11 +138,11 @@ int main(int argc, char *argv[]) {
 
         // Receive data from the connected client
         ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
-        if (n != request_bytes) {
+        if (n != REQUEST_BYTES) {
             if (n < 0) {
                 perror("recv");
             } else {
-                fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, request_bytes);
+                fprintf(stderr, "recv: got %zd bytes, expected %d\n", n, REQUEST_BYTES);
             }
             close(client_fd);
         } else {
