@@ -19,24 +19,24 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     bool found = false;
     uint64_t answer = 0;
 
-        for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
-            uint8_t brute_hash[32];
+    for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
+        uint8_t brute_hash[32];
 
-            uint64_t candidate_le = htole64(i);
-            lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
-            if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
-                answer = i;
-                found = true;
-                break;
-            }
+        uint64_t candidate_le = htole64(i);
+        lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
+        if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
+            answer = i;
+            found = true;
+            break;
         }
+    }
 
-        uint64_t answer_be;
-        if (!found) {
-            answer_be = htobe64(0); // submit a guess of 0 since we failed.
-        } else {
-            answer_be = htobe64(answer);
-        }
+    uint64_t answer_be;
+    if (!found) {
+        answer_be = htobe64(0); // submit a guess of 0 since we failed.
+    } else {
+        answer_be = htobe64(answer);
+    }
     return answer_be;
 }
 
