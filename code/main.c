@@ -40,7 +40,17 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     return answer_be;
 }
 
-int main(void) {
+int main(int argc, char *argv[]) {
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s <port>\n", argv[0]);
+        return 1;
+    }
+    int port = atoi(argv[1]);
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr, "invalid port: %s\n", argv[1]);
+        return 1;
+    }
+
     // the goal here is to first recieve a single request and return some data and have the tcp close.
     int request_bytes = 49;
     //int response_bytes = 8;
@@ -64,7 +74,7 @@ int main(void) {
 
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
-    address.sin_port = htons(5003); // Hardcoding the port for now to work with the client.
+    address.sin_port = htons(port);
     address.sin_addr.s_addr = htonl(INADDR_ANY);
 
     if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {

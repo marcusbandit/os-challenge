@@ -16,4 +16,4 @@ build:
 	make clean
 	make server
 run: 
-	./server
+	./server 5003
