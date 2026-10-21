@@ -57,6 +57,11 @@ int main(void) {
         return 1;
     }
 
+    int reuse = 1;
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) < 0) {
+        perror("setsockopt");
+    }
+
     struct sockaddr_in address = {0};
     address.sin_family = AF_INET;
     address.sin_port = htons(5003); // Hardcoding the port for now to work with the client.
