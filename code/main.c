@@ -62,6 +62,7 @@ typedef struct job {
     uint8_t hash[32];
     uint64_t start;
     uint64_t end;
+    uint8_t priority;
     uint64_t seq;
     int fd;
     struct job *next_job;
@@ -92,10 +93,17 @@ static uint64_t reverse_hashing_function(const uint8_t *hash, uint64_t start, ui
     return htobe64(0);
 }
 
+static bool more_urgent(const job *a, const job *b) {
+    if (a->priority != b->priority) {
+        return a->priority > b->priority;
+    }
+    return a->seq < b->seq;
+}
+
 static job *pick_job(void) {
     job *best = NULL;
     for (job *j = jobs; j != NULL; j = j->next_job) {
-        if ((best == NULL || j->seq < best->seq)) {
+        if ((best == NULL || more_urgent(j, best))) {
             best = j;
         }
     }
@@ -145,6 +153,7 @@ static void submit_request(int client_fd, const easy_packet *packet) {
     memcpy(j->hash, packet->hash, 32);
     j->start = packet->start;
     j->end = packet->end;
+    j->priority = packet->priority;
     j->fd = client_fd;
 
     pthread_mutex_lock(&jobs_lock);
