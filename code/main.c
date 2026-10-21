@@ -42,11 +42,10 @@ size_t num_packet_segments;      // Number of arrays
 typedef struct Hash_Table_Entry {
     uint8_t hash[32];
     uint64_t value;
-    struct Hash_Table_Entry *next;
 } Hash_Table_Entry;
 
-uint32_t Hash_Table_Size = 30000000 + 2; // just add 2 extra in case idk.
-Hash_Table_Entry **Hash_Table;
+uint32_t Hash_Table_Size = 30000002 * 1.25; // allocate 25% more entries so the Open Adressing implementation can work.
+Hash_Table_Entry *Hash_Table = NULL;
 
 uint8_t unoccupied_hash_reference[32] = {0};
 
@@ -73,36 +72,17 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
         for (int j = 0; j < 32; j++) {
             Brute_Hash_number = (Brute_Hash_number * 256 + brute_hash[j]) % Hash_Table_Size;
         }
-
-        Hash_Table_Entry *entry = Hash_Table[Brute_Hash_number];
-        if (entry == NULL) {
-            // This bucket has never been used.
-            entry = calloc(1, sizeof(*entry));
-
-            if (entry == NULL) {
-                perror("calloc");
-                abort();
-            }
-
-            Hash_Table[Brute_Hash_number] = entry;
-        }
         
-        Hash_Table_Entry *Hash_Entry_Ptr = Hash_Table[Brute_Hash_number];
+        Hash_Table_Entry *Hash_Entry_Ptr = &Hash_Table[Brute_Hash_number];
 
-        while (memcmp(unoccupied_hash_reference, Hash_Entry_Ptr->hash, 32) != 0 && memcmp(brute_hash, Hash_Entry_Ptr->hash, 32) != 0) {
-            // Hashes are different, so we want to make a seperate entry
-            if (Hash_Entry_Ptr->next == NULL) {
-                // next Entry is free.
-                // malloc returns NULL it means we are cooked anyways so i wont bother checking if it succeeds or not, just let it crash.
-                Hash_Table_Entry *New_Hash_Entry = malloc(sizeof(Hash_Table_Entry));
-                New_Hash_Entry->next = NULL; 
-                Hash_Entry_Ptr->next = New_Hash_Entry;
-                Hash_Entry_Ptr = Hash_Entry_Ptr->next;
-                break;
-            } else {
-                Hash_Entry_Ptr = Hash_Entry_Ptr->next;
-            }
-        } 
+        uint32_t slot = Brute_Hash_number;
+
+        while (memcmp(Hash_Table[slot].hash, brute_hash, 32) != 0 && memcmp(Hash_Table[slot].hash, unoccupied_hash_reference, 32) != 0) {
+            slot = (slot + 1) % Hash_Table_Size;
+        }
+
+        Hash_Entry_Ptr = &Hash_Table[slot];
+
         Hash_Entry_Ptr->value = htobe64(i);
         memcpy(Hash_Entry_Ptr->hash, brute_hash, 32);
 
@@ -169,6 +149,10 @@ int main(void) {
     uint8_t threads = 1;
     pthread_t tid[threads];
     Hash_Table = calloc(Hash_Table_Size, sizeof(*Hash_Table));
+    if (Hash_Table == NULL) {
+        perror("calloc Hash_Table");
+        return 1;
+    }
 
     num_packet_segments = threads;
     packet_segments = malloc(num_packet_segments * sizeof(Packet_Store));
@@ -241,34 +225,27 @@ int main(void) {
             }
             printf("\n");
 
-            Hash_Table_Entry *entry = Hash_Table[Hash_Number];
-            if (entry == NULL) {
-                // This bucket has never been used.
-                entry = calloc(1, sizeof(*entry));
-                
-                if (entry == NULL) {
-                    perror("calloc");
-                    abort();
+            // find the correct bucket if needed
+            Hash_Table_Entry *Hash_Entry_Ptr = &Hash_Table[Hash_Number];
+
+            bool found_match = false;
+
+            // iterate through all entries in the table until a free one is found.
+            for (uint32_t j = 0; j < Hash_Table_Size; j++) {
+                uint64_t Hash_Number64 = (uint64_t)Hash_Number + j;
+                uint32_t slot = (uint32_t)(Hash_Number64 % Hash_Table_Size);
+                Hash_Entry_Ptr = &Hash_Table[slot];
+
+                if (memcmp(packet_aaa->hash, Hash_Entry_Ptr->hash, 32) == 0) {
+                    // Existing matching hash found.
+                    found_match = true;
+                    break;
                 }
 
-                Hash_Table[Hash_Number] = entry;
-            }
-            // find the correct bucket if needed
-            Hash_Table_Entry *Hash_Entry_Ptr = Hash_Table[Hash_Number];
-            bool found_match = true;
-            if (memcmp(unoccupied_hash_reference, Hash_Entry_Ptr->hash, 32) != 0) {
-                while (memcmp(unoccupied_hash_reference, Hash_Entry_Ptr->hash, 32) != 0 && memcmp(packet_aaa->hash, Hash_Entry_Ptr->hash, 32) != 0) {
-                    // Hashes are different, so we check next Entry.
-                    if (Hash_Entry_Ptr->next != NULL) {
-                        Hash_Entry_Ptr=Hash_Entry_Ptr->next;
-                    } else {
-                        // no existing match exists.
-                        found_match = false;
-                        break;
-                    }
+                if (memcmp(unoccupied_hash_reference, Hash_Entry_Ptr->hash, 32) == 0) {
+                    // Reached an empty slot; no matching hash exists.
+                    break;
                 }
-            } else {
-                found_match = false;
             }
             
             if (found_match == true) {
