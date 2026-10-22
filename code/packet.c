@@ -34,7 +34,7 @@ easy_packet *easy_packet_create(uint8_t *_packet) {
     memcpy(&start, _packet + 32, 8);
     memcpy(&end, _packet + 40, 8);
     memcpy(&priority, _packet + 48, 1);
-
+    
     //printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", start, end);
     start = htole64(be64toh(start));
     end = htole64(be64toh(end));
