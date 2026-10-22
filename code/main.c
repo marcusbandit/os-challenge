@@ -10,6 +10,9 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <inttypes.h>
+#include <fcntl.h>
 
 #define LONESHA256_IMPLEMENTATION
 #include "lonesha256.h"
@@ -32,6 +35,20 @@
 *       im not sure the hash_table can be easily expanded to the new range without breaking the entries already stored in it.
 *   
 */
+
+/*
+* Changed some stuff now we save the Hash_Table in a file
+* Generating the empty file alone is excrutiatingly slow,
+* could consider splitting the file up so there is 1 file pr. thread or something?
+* basically file 1 = i:0 -> i:10mil-1, file 2 = i:10mil -> i:20mil-1
+*/
+
+/*BUGS
+* currently it doenst properly read the data of already calculated entries, and isnt threadsafe
+*/
+
+#define THREADS 1
+
 typedef struct {
     easy_packet *packet;
 } Packet_Store;
@@ -45,9 +62,74 @@ typedef struct Hash_Table_Entry {
 } Hash_Table_Entry;
 
 uint32_t Hash_Table_Size = 30000002 * 1.25; // allocate 25% more entries so the Open Adressing implementation can work.
-Hash_Table_Entry *Hash_Table = NULL;
+//Hash_Table_Entry *Hash_Table = NULL;
 
 uint8_t unoccupied_hash_reference[32] = {0};
+
+char *filepath = "hash_table_cache.bin";
+
+int hash_table_cache_fd;
+
+
+uint32_t locked_indexes[THREADS];
+pthread_mutex_t locked_indexes_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_cond_t locked_indexes_cond = PTHREAD_COND_INITIALIZER;
+
+void write_Hash_Table(Hash_Table_Entry *entry, uint32_t i) {
+    // this could check a lock and wait until the lock is free before running to work with threading
+    pthread_mutex_lock(&locked_indexes_mutex);
+    bool running_edit_on_index = true;
+    while (running_edit_on_index) {
+        running_edit_on_index = false;
+        for (int j = 0; j < THREADS; j++)
+        {
+            if (locked_indexes[j] == i) {
+                // wait for it to finish
+                running_edit_on_index = true;
+                pthread_cond_wait(&locked_indexes_cond, &locked_indexes_mutex);
+                // what if something else changed and the index wasnt freed?
+                break; 
+            }
+        }
+    }
+
+    // find/wait for a free slot;
+    int locked_index_slot;
+    bool free_slot_found = false;
+    while (!free_slot_found) {
+        free_slot_found = false;
+        for (int j = 0; j < THREADS; j++)
+        {
+            if (locked_indexes[j] == 0) {
+                free_slot_found = true;
+                locked_index_slot = j;
+                break;
+            }
+        }
+        if (!free_slot_found) {
+            pthread_cond_wait(&locked_indexes_cond, &locked_indexes_mutex);
+        }
+    }
+    locked_indexes[locked_index_slot] = i;
+    pthread_mutex_unlock(&locked_indexes_mutex);
+    
+    
+    
+    off_t offset = (off_t)i * sizeof(Hash_Table_Entry);
+
+    pwrite(hash_table_cache_fd, entry, sizeof(*entry), offset);
+
+    pthread_mutex_lock(&locked_indexes_mutex);
+    locked_indexes[locked_index_slot] = 0;
+    pthread_cond_broadcast(&locked_indexes_cond);
+    pthread_mutex_unlock(&locked_indexes_mutex);
+}
+
+void read_Hash_Table(Hash_Table_Entry *entry, uint32_t i) {    
+    off_t offset = (off_t)i * sizeof(Hash_Table_Entry);
+
+    pread(hash_table_cache_fd, entry, sizeof(*entry), offset);
+}
 
 uint64_t reverse_hashing_function(easy_packet *easy_packet) {
     int answer = -1;
@@ -73,19 +155,22 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
             Brute_Hash_number = (Brute_Hash_number * 256 + brute_hash[j]) % Hash_Table_Size;
         }
         
-        Hash_Table_Entry *Hash_Entry_Ptr = &Hash_Table[Brute_Hash_number];
+        Hash_Table_Entry *Hash_Entry_Ptr; //&Hash_Table[Brute_Hash_number];
+        Hash_Entry_Ptr = calloc(1, sizeof(*Hash_Entry_Ptr));
+        
 
         uint32_t slot = Brute_Hash_number;
 
-        while (memcmp(Hash_Table[slot].hash, brute_hash, 32) != 0 && memcmp(Hash_Table[slot].hash, unoccupied_hash_reference, 32) != 0) {
+        read_Hash_Table(Hash_Entry_Ptr, slot);
+        while (memcmp(Hash_Entry_Ptr->hash, brute_hash, 32) != 0 && memcmp(Hash_Entry_Ptr->hash, unoccupied_hash_reference, 32) != 0) {
             slot = (slot + 1) % Hash_Table_Size;
         }
 
-        Hash_Entry_Ptr = &Hash_Table[slot];
+        read_Hash_Table(Hash_Entry_Ptr, slot);
 
         Hash_Entry_Ptr->value = htobe64(i);
         memcpy(Hash_Entry_Ptr->hash, brute_hash, 32);
-
+        free(Hash_Entry_Ptr);
         if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
             answer = i;
             printf("success, message is: '%s'\nHash_Table entry for successful guess is now at idx: '%d'\n", brute_message, Brute_Hash_number);
@@ -95,20 +180,12 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
             }
             printf("\n");
         }
-
-        if (i % 1000000 == 0) {
+        
+        if (i % 10000 == 0) {
             printf("Still working on i = %" PRIu64 "\n", i);
             fflush(stdout);
-
-            double pointer_table_mb = (double)Hash_Table_Size * sizeof(*Hash_Table) / 1e6;
-
-            double entries_mb = (double)i * sizeof(Hash_Table_Entry) / 1e6;
-
-            printf("Pointer table: %.2f MB\n", pointer_table_mb);
-            printf("Allocated entries: %" PRIu64 "\n", i);
-            printf("Entry storage: %.2f MB\n", entries_mb);
-            printf("Estimated total: %.2f MB\n", pointer_table_mb + entries_mb);
         }
+        
     }
     printf("This thread finished all its Hash_Map_Entries\n");
     uint64_t answer_be;
@@ -146,15 +223,85 @@ void* thread(void *_index) {
 int main(void) {
     // for now we manually define how many threads and just set it to 8
     //occupied_hash_reference = calloc(32, sizeof(uint8_t));
-    uint8_t threads = 1;
-    pthread_t tid[threads];
-    Hash_Table = calloc(Hash_Table_Size, sizeof(*Hash_Table));
+    pthread_t tid[THREADS];
+    
+    // initialize a file with dummy data.
+    _Static_assert(sizeof(Hash_Table_Entry) == 40, "Unexpected struct padding");
+    
+    bool existing_file;
+    if (access(filepath, F_OK) == 0) {
+        // File exists
+        existing_file = true;
+    } else {
+        // File doesn't exist (or isn't accessible)
+        existing_file = false;
+    }
+
+    struct stat st;
+
+    if (stat(filepath, &st) == 0) {
+        printf("File size: %jd bytes\n", (intmax_t)st.st_size);
+        printf("Expected size: %d bytes\n", 40 * Hash_Table_Size);
+    }
+
+    if (!existing_file || (intmax_t)st.st_size != (intmax_t)(40 * Hash_Table_Size)) {
+        FILE *file;
+        file = fopen(filepath, "w+b");
+        if (!file) {
+            perror("fopen");
+        }
+
+        printf("writing new template file:\n");
+        int fd = open(filepath, O_RDWR);
+        off_t size = (off_t)Hash_Table_Size * sizeof(Hash_Table_Entry);
+
+        if (ftruncate(fd, size) == -1) {
+            perror("ftruncate");
+            close(fd);
+            return 1;
+        }
+        printf("done writing new template file:\n");
+    }
+
+    if (stat(filepath, &st) == 0) {
+        printf("File size: %jd bytes\n", (intmax_t)st.st_size);
+        printf("Expected size: %d bytes\n", 40 * Hash_Table_Size);
+    }
+
+
+    hash_table_cache_fd = open(filepath, O_RDWR);
+
+    if (hash_table_cache_fd == -1) {
+        perror("open");
+        return 1;
+    }
+    /* test code
+    code to update specific entry in file
+    Hash_Table_Entry *test_entry;
+    test_entry = calloc(1, sizeof(*test_entry));
+    test_entry->value=69420;
+    write_Hash_Table(test_entry, 100);
+    free(test_entry);
+    
+
+    code for reading a specific entry
+    //Hash_Table_Entry *test_entry;
+    test_entry = calloc(1, sizeof(*test_entry));
+    read_Hash_Table(test_entry, 100);
+    printf("Found value: %ld at: %d\n", test_entry->value, 100);
+    read_Hash_Table(test_entry, 99);
+    printf("Found value: %ld at: %d\n", test_entry->value, 99);
+    free(test_entry);
+    */
+
+
+    /*Hash_Table = calloc(Hash_Table_Size, sizeof(*Hash_Table));
     if (Hash_Table == NULL) {
         perror("calloc Hash_Table");
         return 1;
-    }
+    }*/
 
-    num_packet_segments = threads;
+    num_packet_segments = THREADS;
     packet_segments = malloc(num_packet_segments * sizeof(Packet_Store));
 
     // the goal here is to first recieve a single request and return some data and have the tcp close.
@@ -206,7 +353,7 @@ int main(void) {
             perror("recv");
         } else {
             
-            printf("threads alotted: %d\n", threads);
+            printf("threads alotted: %d\n", THREADS);
             printf("Received %zd bytes from client\n", n);
             uint64_t answer;
             
@@ -226,7 +373,9 @@ int main(void) {
             printf("\n");
 
             // find the correct bucket if needed
-            Hash_Table_Entry *Hash_Entry_Ptr = &Hash_Table[Hash_Number];
+            Hash_Table_Entry *Hash_Entry_Ptr; //&Hash_Table[Hash_Number];
+            Hash_Entry_Ptr = calloc(1, sizeof(*Hash_Entry_Ptr));
+            read_Hash_Table(Hash_Entry_Ptr, Hash_Number);
 
             bool found_match = false;
 
@@ -234,7 +383,7 @@ int main(void) {
             for (uint32_t j = 0; j < Hash_Table_Size; j++) {
                 uint64_t Hash_Number64 = (uint64_t)Hash_Number + j;
                 uint32_t slot = (uint32_t)(Hash_Number64 % Hash_Table_Size);
-                Hash_Entry_Ptr = &Hash_Table[slot];
+                read_Hash_Table(Hash_Entry_Ptr, slot);
 
                 if (memcmp(packet_aaa->hash, Hash_Entry_Ptr->hash, 32) == 0) {
                     // Existing matching hash found.
@@ -258,7 +407,7 @@ int main(void) {
                 printf("\n");
             } else {
                 printf("No Hash_Table entry found at idx: '%d'\n", Hash_Number);
-                for(uint8_t i = 0; i < threads; i++) {
+                for(uint8_t i = 0; i < THREADS; i++) {
                     easy_packet *packet_aaa = easy_packet_create(request_packet);
 
                     // uint8_t threads = 3
@@ -267,8 +416,8 @@ int main(void) {
                     uint64_t range = end-start; //10
 
                     // floor division
-                    uint64_t thread_range = range / threads; //3
-                    uint64_t remainder = range % threads; //1
+                    uint64_t thread_range = range / THREADS; //3
+                    uint64_t remainder = range % THREADS; //1
 
                     // simple min function to figure what offset we should use.
                     uint8_t start_offset = (i < remainder) ? i : remainder;  //0, 1, 1
@@ -289,7 +438,7 @@ int main(void) {
                     pthread_create(&tid[i], NULL, thread, index);
                 }
                 // Wait for all threads to finish
-                for(int i = 0; i < threads; i++) {
+                for(int i = 0; i < THREADS; i++) {
                     void *returned;
                     pthread_join(tid[i], &returned); 
                     if (returned != NULL) {
@@ -299,6 +448,7 @@ int main(void) {
                 }
                 printf("All threads returned");
             }
+            free(Hash_Entry_Ptr);
 
             if (send(client_fd, &answer, sizeof(answer), 0) < 0) {
                 perror("send");
@@ -309,5 +459,6 @@ int main(void) {
     close(client_fd);
     close(server_fd);
 
+    close(hash_table_cache_fd);
     return 0;
 }
