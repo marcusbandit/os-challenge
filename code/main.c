@@ -7,14 +7,22 @@
 #include "net.h"
 #include "workers.h"
 
-int main(int argc, char *argv[]) {
+static int parse_port(int argc, char *argv[]) {
     if (argc != 2) {
         fprintf(stderr, "usage: %s <port>\n", argv[0]);
-        return 1;
+        return -1;
     }
     int port = atoi(argv[1]);
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "invalid port: %s\n", argv[1]);
+        return -1;
+    }
+    return port;
+}
+
+int main(int argc, char *argv[]) {
+    int port = parse_port(argc, argv);
+    if (port < 0) {
         return 1;
     }
 
