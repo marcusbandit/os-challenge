@@ -15,7 +15,7 @@
 #include "sample_packet_provider.h"
 
 uint64_t reverse_hashing_function(easy_packet *easy_packet) {
-    int answer = -1;
+    uint64_t answer;
 
     // if start is set to 0, it breaks, it appears to be the provided packet senders fault.
     printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
@@ -23,7 +23,7 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
         for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
             uint8_t brute_hash[32];
             char brute_message[32];
-            sprintf(brute_message, "%d", (int)i);
+            sprintf(brute_message, "%ld", i);
 
             uint64_t candidate_le = htole64(i);
             lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
@@ -36,12 +36,10 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
 
         uint64_t answer_be;
         if (answer == -1) {
-            printf("No matching message found in the given range.\n");
-            answer_be = htobe64(0); // submit a guess of 0 since we failed.
-        } else {
-            answer_be = htobe64(answer);
-        }
-    return answer_be;
+            printf("No matching message found in the given range. returning guess of 0\n");
+            answer = 0;
+        } 
+    return htobe64(answer);
 }
 
 int main(void) {

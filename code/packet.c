@@ -18,11 +18,11 @@ easy_packet *easy_packet_create(uint8_t *_packet) {
 
     /*printf("start bytes: ");
     for (int i = 32; i < 40; i++)
-        printf("%02x ", _packet[i]);
+        printf("%ld ", _packet[i]);
     printf("\n");
     printf("end bytes: ");
     for (int i = 40; i < 48; i++)
-        printf("%02x ", _packet[i]);
+        printf("%ld ", _packet[i]);
     printf("\n");*/
 
     uint8_t hash[32];

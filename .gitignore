@@ -10,9 +10,18 @@ bootstrap.sh
 arm64/
 x86_64/
 
+testing-folder/
+notes.txt
+
+code/test_main.txt
+code/working_sinle_main.txt
+
 # eclipse files
 .cproject
 .project
+
+# run-client-files
+*.sh
 
 # object/build files
 *.o
