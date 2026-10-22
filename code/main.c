@@ -172,6 +172,11 @@ static void *worker(void *arg) {
 
 static void submit_request(int client_fd, const easy_packet *packet) {
     uint64_t answer_be;
+    // an empty range would never finish
+    if (packet->start >= packet->end) {
+        send_answer(client_fd, htobe64(0));
+        return;
+    }
     if (cache_lookup(packet->hash, &answer_be)) {
         send_answer(client_fd, answer_be);
         return;
