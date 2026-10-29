@@ -24,6 +24,7 @@ typedef struct client_request client_request_t;
 
 struct client_request {
     int socket;
+    uint64_t client_request_index;
     easy_packet packet;
     client_request_t *next;
 };
@@ -43,7 +44,10 @@ static client_request_t *client_requests;
 static pthread_mutex_t client_requests_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t request_changed = PTHREAD_COND_INITIALIZER; // helps the main thread sleep when no new requests are added.
 
-static uint64_t current_request_index = 0; // managed by the main thread, read by other threads to see if they should end. 
+static uint64_t client_request_entries = 0; // for each now request sent by the client we use give it this value and increment it.
+static uint64_t current_request_index = 0;  // managed by the main thread, read by other threads to see if they should end. 
+
+static uint64_t running_request_index; // only ever accessed in main thread so doesnt need mutex stuff.
 enum RequestStatus {
     FINISHED,
     RUNNING,
@@ -55,6 +59,16 @@ static int request_bytes = 49;
 static int response_bytes = 8;
 
 static int server_socket = -1;
+
+/* NOTES:
+*
+*   This has major issues with keeping track of which requests are what because of priority queue being messed up.
+*   EDIT: i think i fixed the bug but still need to refactor it definetely.
+*   Therefore i need to refactor it to more easily find a fix those bugs.
+*   
+*/
+
+
 //int client_request_sockets[THREADS];
 //pthread_t thread_array[THREADS];
 //bool thread_finished[THREADS] = { false };
@@ -66,6 +80,16 @@ void handle_signal(int signal_number)
     (void)signal_number; // since we havent implemented a specific shutdown from signal number, void it to please he compiler
     shutdown_requested = 1;
 }*/
+
+uint64_t client_requests_size() {
+    uint64_t size = 0;
+    client_request_t *next = client_requests;
+    while(next != NULL) {
+        size++;
+        next = next->next;
+    }
+    return size;
+}
 
 // need to ensure this thing handle segments that dont contian the answer later for when i split the package up
 reverse_hashing_result reverse_hashing_function(easy_packet *easy_packet, uint64_t local_request_index) {
@@ -79,15 +103,17 @@ reverse_hashing_result reverse_hashing_function(easy_packet *easy_packet, uint64
 
     for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
         uint8_t brute_hash[32];
-        char brute_message[32];
-        sprintf(brute_message, "%ld", i);
 
         uint64_t candidate_le = htole64(i);
         lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
         if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
             result.answer = i;
             result.succeeded = true;
+            pthread_mutex_lock(&client_requests_mutex);
             current_request_index++;
+            pthread_mutex_unlock(&client_requests_mutex);
+            char brute_message[32];
+            sprintf(brute_message, "%ld", i);
             printf("success, message is: %s\n", brute_message);
             break;
         }
@@ -202,26 +228,40 @@ void* persistent_connection_handler(void *input) {
 
             easy_packet *packet = easy_packet_create(buffer);
 
+
+            pthread_mutex_lock(&client_requests_mutex);
             client_request_t *new_request = malloc(sizeof(*new_request)); // lets assume malloc doesnt fail for now.
+            new_request->client_request_index = client_request_entries;
+            client_request_entries++;
             new_request->packet = *packet;
             free(packet);
             new_request->socket = client_request_socket;
             new_request->next = NULL;
 
-            // add the new request to the linked list
-            pthread_mutex_lock(&client_requests_mutex);
+            // add the new request to the linked list, SHOULD INSERT BASED ON PRIORITY
+            printf("client_requests_size before adding new request: %ld\n", client_requests_size());
             client_request_t *next = client_requests;
-            if (next != NULL) {
-                client_request_t *current = next;
-                while (next != NULL)
-                {
-                    current = next;
-                    next = next->next;
+            client_request_t *prev = NULL;
+            
+            while (next != NULL) {
+                if (next->packet.priority < new_request->packet.priority) {
+                    break;
                 }
-                current->next = new_request;
-            } else {
-                client_requests = new_request;
+
+                prev = next;
+                next = next->next;
             }
+            new_request->next = next;
+            
+            if (prev == NULL) {
+                // Insert at the head, including when the list is empty.
+                client_requests = new_request;
+            } else {
+                // Insert after prev and before next.
+                prev->next = new_request;
+            }
+
+            printf("client_requests_size after adding new request: %ld\n", client_requests_size());
             pthread_cond_signal(&request_changed);  
             pthread_mutex_unlock(&client_requests_mutex);
             //printf("we successfully stored the packet in the linked list.\n");
@@ -308,27 +348,53 @@ int main(void) {
             pthread_cond_wait(&request_changed, &client_requests_mutex);
         }
 
-        client_request_t *chosen_request = client_requests;
 
-        // clean the job, works for now since we just take the first job always.
+        client_request_t *chosen_request = NULL;
         if(active_request == FINISHED) {
-            if (client_requests == NULL) {
-                printf("This should never happen, if it happens we accept defeat and crash\n");
+            // find the last completed request if it exists, then remove it.
+            // note that current_request_index is incremented after the request finishes. so ast request is (current_request_index - 1)
+            printf("client_requests_size before removing last request: %ld\n", client_requests_size());
+            if (current_request_index != 0) {
+                client_request_t *last_request = NULL;
+                client_request_t *next = NULL;
+
+                if(client_requests != NULL) {
+                    next = client_requests->next;
+                    if(client_requests->client_request_index == running_request_index) {
+                        free(client_requests);
+                        client_requests = next;
+                    } else {
+                        client_request_t *current = client_requests;
+                        next = current->next;
+                        while(next != NULL) {
+                            if(next->client_request_index == running_request_index) {
+                                last_request = next;
+                                break;
+                            }
+                            current = next;
+                            next = next->next;                
+                        }
+                        // we found a previous request, delete it.
+                        if (last_request != NULL) {
+                            // 'last_request->next' may be NULL but assigning current->next to NULL should be fine
+                            current->next = last_request->next;
+                            free(last_request);
+                        }
+                    }
+                }
             }
-            if(client_requests->next == NULL) {
-                free(client_requests);
-                client_requests = NULL;
-            } else {
-                client_request_t *old = client_requests;
-                client_requests = client_requests->next;
-                free(old);
-            }
-            chosen_request = client_requests;
+            printf("client_requests_size after removing last request: %ld\n", client_requests_size());
             active_request = READY;
+        }
+
+        // select the next job in the priority queue to work on
+        if (client_requests != NULL) {
+            chosen_request = client_requests; // just grab the first item in the queue simple.
         }
         pthread_mutex_unlock(&client_requests_mutex);
 
         if(active_request == READY && chosen_request) {
+            running_request_index = chosen_request->client_request_index;
             //current_request_index++;
             //printf("    Sending request at socket %d to workers.\n", chosen_request->socket);
 
