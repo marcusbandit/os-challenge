@@ -17,29 +17,64 @@
 #include "lonesha256.h"
 #include "packet.h"
 
-#define THREADS 4
+#define THREADS 16
+#define BACKLOG_SIZE 500
 
-int request_bytes = 49;
-int response_bytes = 8;
+typedef struct client_request client_request_t;
 
-int server_socket = -1;
-int client_request_sockets[THREADS];
-pthread_t thread_array[THREADS];
-bool thread_finished[THREADS] = { false };
+struct client_request {
+    int socket;
+    easy_packet packet;
+    client_request_t *next;
+};
 
-// this code helps us shutdown and clos all sockets.
+typedef struct {
+    int socket;
+    easy_packet packet;
+    uint64_t worker_request_index;
+} worker_request_t;
+
+typedef struct  {
+    bool succeeded;
+    uint64_t answer;
+} reverse_hashing_result;
+
+static client_request_t *client_requests;
+static pthread_mutex_t client_requests_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t request_changed = PTHREAD_COND_INITIALIZER; // helps the main thread sleep when no new requests are added.
+
+static uint64_t current_request_index = 0; // managed by the main thread, read by other threads to see if they should end. 
+enum RequestStatus {
+    FINISHED,
+    RUNNING,
+    READY,
+};
+static enum RequestStatus active_request = READY;
+
+static int request_bytes = 49;
+static int response_bytes = 8;
+
+static int server_socket = -1;
+//int client_request_sockets[THREADS];
+//pthread_t thread_array[THREADS];
+//bool thread_finished[THREADS] = { false };
+
+/* this code helps us shutdown and close all sockets.
 static volatile sig_atomic_t shutdown_requested = 0;
 void handle_signal(int signal_number)
 {
-    (void)signal_number; // this is just to get rid of compiler warnings.
+    (void)signal_number; // since we havent implemented a specific shutdown from signal number, void it to please he compiler
     shutdown_requested = 1;
-}
+}*/
 
-uint64_t reverse_hashing_function(easy_packet *easy_packet) {
-    uint64_t answer = 0;
+// need to ensure this thing handle segments that dont contian the answer later for when i split the package up
+reverse_hashing_result reverse_hashing_function(easy_packet *easy_packet, uint64_t local_request_index) {
+    reverse_hashing_result result;
+    result.succeeded = false;
+    result.answer = 0;
 
     // if start is set to 0, it breaks, it appears to be the provided packet senders fault.
-    printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
+    //printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
     fflush(stdout);
 
     for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
@@ -50,147 +85,173 @@ uint64_t reverse_hashing_function(easy_packet *easy_packet) {
         uint64_t candidate_le = htole64(i);
         lonesha256(brute_hash, (const unsigned char *)&candidate_le, sizeof(candidate_le));
         if (memcmp(brute_hash, easy_packet->hash, sizeof(brute_hash)) == 0) {
-            answer = i;
+            result.answer = i;
+            result.succeeded = true;
+            current_request_index++;
             printf("success, message is: %s\n", brute_message);
             break;
+        }
+        // if another thread already succeded we can just stop searching here and let the thread die.
+        if (current_request_index != local_request_index) {
+            //printf("returning early, should be time saved\n");
+            return result;
         }
     }
 
     // if no answer was found we just return the defaul guess of 0;
-    return htobe64(answer);
+    result.answer = htobe64(result.answer);
+    return result;
 }
 
-int handle_client_request(int client_request_socket) {
-    printf("Handling the request has finally started\n");
-    uint8_t buffer[request_bytes];
-    ssize_t recieved_bytes = 0;
 
-    // Make sure to fully recieve the packet.
-    while (recieved_bytes < request_bytes) {
-        ssize_t recv_result;
-        uint8_t *recieved_buffer_index = recieved_bytes + buffer;
-        recv_result = recv(client_request_socket, recieved_buffer_index, sizeof(buffer) - recieved_bytes, 0);
-        if (recv_result == -1) {
-            perror("listen");
-            close(client_request_socket);
-            return -1;
-        } else if(recv_result > 0) {
-            recieved_bytes += recv_result;
-        } else {
-            break; // client there are no more bytes to recieve, shouldnt reach this point
+
+void* request_worker(void *input) {
+    // store the request index so we can quit if the index changes meaning some other thread found the answer.
+    worker_request_t worker_request_local = *(worker_request_t *)input;
+    free(input);
+    worker_request_t *worker_request = malloc(sizeof(*worker_request));
+    *worker_request = worker_request_local;
+
+    easy_packet *packet = malloc(sizeof(*packet));
+    *packet = worker_request->packet;
+
+    //printf("Worker created for task index: %ld, for socket: %d\n", worker_request->worker_request_index, worker_request->socket);
+
+    // should change this so we can quit if other worker found first.
+    reverse_hashing_result result = reverse_hashing_function(packet, worker_request->worker_request_index);
+
+    if(result.succeeded) {
+
+        //send the packet
+        //printf("we calculated the return value for the client\n");
+        ssize_t sent_bytes = 0;
+
+        // We also make sure to fully send the answer although very unlikely this fails with something like a uint64_t.    
+        while (sent_bytes < response_bytes) {
+            ssize_t send_result;
+            uint8_t *answer_ptr = sent_bytes + (uint8_t *)&result.answer;
+
+            send_result = send(worker_request->socket, answer_ptr, sizeof(result.answer) - sent_bytes, 0);
+            if (send_result == 0) {
+                // It might not always make sense to just quit, but will do for now.
+                perror("send");
+                close(worker_request->socket); 
+                return 0;
+            } else if(send_result > 0) {
+                sent_bytes += send_result;
+            } else {
+                // Case: 0 new bytes sent.
+            }
         }
+        //printf("we finished sending the response to client\n");
+
+        // after we finish sending our result, we close connection.
+        //printf("Now closing socket %d\n", worker_request->socket);
+        close(worker_request->socket);
+
+        pthread_mutex_lock(&client_requests_mutex);
+        active_request = FINISHED; // tell main that the request has been resolved
+        pthread_cond_signal(&request_changed);
+        pthread_mutex_unlock(&client_requests_mutex);
+    } else {
+        //printf("This thread failed to find an answer for socket: %d\n", worker_request->socket);
     }
-    printf("we got the packet from the client\n");
 
-    easy_packet *packet = easy_packet_create(buffer);
-
-    uint64_t answer_be = reverse_hashing_function(packet);
-    printf("we calculated the return value for the client\n");
-    ssize_t sent_bytes = 0;
-
-    // We also make sure to fully send the answer although very unlikely this fails with something like a uint64_t.    
-    while (sent_bytes < response_bytes) {
-        ssize_t send_result;
-        uint8_t *answer_ptr = sent_bytes + (uint8_t *)&answer_be;
-
-        send_result = send(client_request_socket, answer_ptr, sizeof(answer_be) - sent_bytes, 0);
-        if (send_result == -1) {
-            // It might not always make sense to just quit, but will do for now.
-            perror("send");
-            close(client_request_socket); 
-            return -1;
-        } else if(send_result > 0) {
-            sent_bytes += send_result;
-        } else {
-            // Case: 0 new bytes sent.
-        }
-    }
-    printf("we finished sending the response to client\n");
-
-    // after we finish sending our result, we close connection.
-    close(client_request_socket);
+    free(packet);
+    free(worker_request);
     return 0;
 }
 
-void* handle_connection(void *input) {
-    int thread_idx = *(int *)input;
-    free((int *)input);
-    int client_request_socket = client_request_sockets[thread_idx];
-    int temp_result = handle_client_request(client_request_socket);
-    int *result = malloc(sizeof(*result));
-    *result = temp_result;
-    thread_finished[thread_idx] = true;
-    pthread_exit(result);
-}
 
+// want to continuously capture client requests, open their sockets and store their packet 
 void* persistent_connection_handler(void *input) {
     (void)input;
-    while(shutdown_requested == 0) {
+    while(true) {//shutdown_requested == 0) {
         // we dont need to worry about addig a delay to the loop because accept waits until a connection is found before returning.
         // basically accept the next request in our queued backlog.
         // the null values are because we want to keep using the previosly defined adress for server_socket 
         int client_request_socket = accept(server_socket, NULL, NULL);
-
         if (client_request_socket == -1) {
             //perror("accept failed");
-            // This error could be cause by there simply being no requests at the moment, 
-            // we will just ignore it and continue the loop.
+            // This error could maybe be caused by there simply being no requests at the moment, 
+            // we will just ignore it and continue the loop for now.
         } else {
-            printf("We recieved a request\n");
+            //printf("We recieved a request at socket: %d\n", client_request_socket);
             // we now a have a socket we can pass to a function that then will handle it from here.
             // wait for an available thread for the request;
-            
-            // check all threads to see if any are unused
-            bool found_available_thread = false;
-            int ii = -1;
-            while (!found_available_thread) {
-                ii++;
-                ii = ii % THREADS;
-                if (client_request_sockets[ii] == -1 ) {
-                    found_available_thread = true;
-                    client_request_sockets[ii] = client_request_socket;
+            //printf("Storing the request in the linked list started.\n");
+            uint8_t buffer[request_bytes];
+            ssize_t recieved_bytes = 0;
+
+            // Make sure to fully recieve the packet.
+            while (recieved_bytes < request_bytes) {
+                ssize_t recv_result;
+                uint8_t *recieved_buffer_index = recieved_bytes + buffer;
+                recv_result = recv(client_request_socket, recieved_buffer_index, sizeof(buffer) - recieved_bytes, 0);
+                if (recv_result == -1) {
+                    perror("listen");
+                    close(client_request_socket);
+                    return 0;
+                } else if(recv_result > 0) {
+                    recieved_bytes += recv_result;
+                } else {
+                    break; // client there are no more bytes to recieve, shouldnt reach this point
                 }
             }
-            printf("We found a free thread for the request\n");
-            
-            pthread_t tid;
-            int *ii_ptr = malloc(sizeof(*ii_ptr));
-            *ii_ptr = ii;
-            pthread_create(&tid, NULL, handle_connection, ii_ptr);
-            thread_array[ii] = tid;
+            //printf("we got the packet from the client\n");
+
+            easy_packet *packet = easy_packet_create(buffer);
+
+            client_request_t *new_request = malloc(sizeof(*new_request)); // lets assume malloc doesnt fail for now.
+            new_request->packet = *packet;
+            free(packet);
+            new_request->socket = client_request_socket;
+            new_request->next = NULL;
+
+            // add the new request to the linked list
+            pthread_mutex_lock(&client_requests_mutex);
+            client_request_t *next = client_requests;
+            if (next != NULL) {
+                client_request_t *current = next;
+                while (next != NULL)
+                {
+                    current = next;
+                    next = next->next;
+                }
+                current->next = new_request;
+            } else {
+                client_requests = new_request;
+            }
+            pthread_cond_signal(&request_changed);  
+            pthread_mutex_unlock(&client_requests_mutex);
+            //printf("we successfully stored the packet in the linked list.\n");
         }
     }
-    pthread_exit(NULL);
+
+    /* this code will be used by the request workers later.
+
+    */
+
+    return 0;
+
+    //pthread_detach(thread);
 }
 
-void shutdown_cleanup() {
-    if (server_socket != -1) {
-        shutdown(server_socket, SHUT_RDWR);
-        close(server_socket);
-        server_socket= -1;
-    }
-
-    for (int i = 0; i < THREADS; i++)
-    {
-        if (client_request_sockets[i] != -1) {
-            close(client_request_sockets[i]);
-            client_request_sockets[i]= -1;
-        }
-    }
-}
-
-int main(void) {     
-    struct sigaction sa = {0};
+// New and hopefully final main
+int main(void) {  
+    // handle custom shutdown logic rerouting.   
+    /*struct sigaction sa = {0};
     sa.sa_handler = handle_signal;
     sigemptyset(&sa.sa_mask);
 
-    if (sigaction(SIGINT, &sa, NULL) == -1 ||
-        sigaction(SIGTERM, &sa, NULL) == -1) {
+    if (sigaction(SIGINT, &sa, NULL) == -1 || sigaction(SIGTERM, &sa, NULL) == -1) {
         perror("sigaction");
         return 1;
     }
+    */
 
-    printf("Main started, PID is: %d",getpid());
+    printf("Main started, PID is: %d\n",getpid());
+    printf("Thread configuration: %d\n", THREADS);
     fflush(stdout);
 
     // AF_INET = IPv4
@@ -234,125 +295,96 @@ int main(void) {
         return 1;
     }
 
-    //init all client sockets to be -1 to denote that they are free
-    for (int i = 0; i < THREADS; i++)
-    {
-        client_request_sockets[i] = -1;
-    }
 
- 
-    /*NOTES: 
-    *   I should have a specific thread just for handling accepts since it freezes.
-    *   This is because, otherwise i have to wait for a new connection before i can check for finished threads
-    */
     pthread_t persistent_connection_handler_threadID;
-    pthread_create(&persistent_connection_handler_threadID, NULL, persistent_connection_handler, NULL);
+    pthread_create(&persistent_connection_handler_threadID, NULL, persistent_connection_handler, NULL);    
+    
+    // when no job is running create and detach threads for the job
+    while(true) {//shutdown_requested == 0) {
 
-    while (shutdown_requested == 0) {    
-        
-        // find a finished thread
-        int i = -1;
-        while (shutdown_requested == 0) {
-            i++;
-            i = i % THREADS;
-            if (client_request_sockets[i] != -1 && thread_finished[i] == true) {
-                break;
+        pthread_mutex_lock(&client_requests_mutex);
+
+        while (active_request == RUNNING) {
+            pthread_cond_wait(&request_changed, &client_requests_mutex);
+        }
+
+        client_request_t *chosen_request = client_requests;
+
+        // clean the job, works for now since we just take the first job always.
+        if(active_request == FINISHED) {
+            if (client_requests == NULL) {
+                printf("This should never happen, if it happens we accept defeat and crash\n");
+            }
+            if(client_requests->next == NULL) {
+                free(client_requests);
+                client_requests = NULL;
+            } else {
+                client_request_t *old = client_requests;
+                client_requests = client_requests->next;
+                free(old);
+            }
+            chosen_request = client_requests;
+            active_request = READY;
+        }
+        pthread_mutex_unlock(&client_requests_mutex);
+
+        if(active_request == READY && chosen_request) {
+            //current_request_index++;
+            //printf("    Sending request at socket %d to workers.\n", chosen_request->socket);
+
+            worker_request_t *worker_requests[THREADS];
+
+
+            for(uint64_t i = 0; i < THREADS; i++){
+                //printf("creating thread %ld\n", i);
+                worker_requests[i] = malloc(sizeof(*worker_requests[i]));
+                worker_requests[i]->worker_request_index = current_request_index;
+                worker_requests[i]->socket = chosen_request->socket;
+                
+
+                easy_packet *packet_aaa = malloc(sizeof(*packet_aaa));
+                *packet_aaa = chosen_request->packet;
+                // uint8_t threads = 3
+                uint64_t start = packet_aaa->start; //1
+                uint64_t end = packet_aaa->end; //10
+                uint64_t range = end-start; //10
+
+                // floor division
+                uint64_t thread_range = range / THREADS; //3
+                uint64_t remainder = range % THREADS; //1
+
+                // simple min function to figure what offset we should use.
+                uint8_t start_offset = (i < remainder) ? i : remainder;  //0, 1, 1
+                // find the value of offset needed.
+                uint8_t end_offset = (i < remainder) ? 1 : 0; //1, 0, 0
+
+                //0+1+(3*1)+1=5, 1+1+(3*2)+0=8, 1+1+(3*3)+0=11
+                packet_aaa->end = start_offset + packet_aaa->start + thread_range * (i + 1) + end_offset;
+                //0+1+(3*0)=1, 1+1+(3*1)=5, 1+1+(3*2)=8,
+                packet_aaa->start = start_offset + packet_aaa->start + thread_range * i;                         
+                
+
+
+                worker_requests[i]->packet = *packet_aaa; // Need to make sure we split up an easy packet so that each thread gets equal share
+                free(packet_aaa);
+            }
+            active_request = RUNNING;
+            for(int i = 0; i < THREADS; i++) {
+                pthread_t detached_worker;
+                pthread_create(&detached_worker, NULL, request_worker, worker_requests[i]);
+                pthread_detach(detached_worker);
             }
         }
-        if (shutdown_requested == 1)
-        {
-            break;
-        }
-        thread_finished[i] = false;
-        client_request_sockets[i] = -1;
-        void *thread_result;    
-        int result = pthread_join(thread_array[i], &thread_result);
-        
-        if (result != 0 || *(int *)thread_result == -1) {
-            close(server_socket);
-            server_socket = -1;
-            free(thread_result);
-            break;
-        }
-        free(thread_result);
     }
-    
-    shutdown_cleanup();
+
+
+    // We just have the main thread do nothing,
+    // if the persistent connetion finishes due to a shutdown being issued we can join it and close the program
     pthread_join(persistent_connection_handler_threadID, NULL);
 
+    // close any sockets still open
+    close(server_socket);
+    // TODO: shutdown_cleanup();
+
     return 0;
 }
-
-
-
-    // OLD WORKING CODE FOR TCP
-    /*
-    // the goal here is to first recieve a single request and return some data and have the tcp close.
-    int request_bytes = 49;
-    //int response_bytes = 8;
-
-    uint8_t request_packet[request_bytes];
-    //char response_packet[response_bytes];
-
-    int server_fd = socket(AF_INET, SOCK_STREAM, 0);
-    int client_fd;
-    
-    // if file descriptor is negative, socket creation failed somehow.
-    if (server_fd < 0) {
-        perror("socket");
-        return 1;
-    }
-
-    struct sockaddr_in address = {0};
-    address.sin_family = AF_INET;
-    address.sin_port = htons(5003); // Hardcoding the port for now to work with the client.
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-
-    if (bind(server_fd, (struct sockaddr *)&address, sizeof(address)) < 0) {
-        perror("bind");
-        close(server_fd);
-        return 1;
-    }
-
-    if (listen(server_fd, 500) < 0) {
-        perror("listen");
-        close(server_fd);
-        return 1;
-    }
-
-    // Wait for a client to connect
-    while (1 == 1) {
-        client_fd = accept(server_fd, NULL, NULL);
-    
-        if (client_fd < 0) {
-            perror("accept");
-            close(server_fd);
-            continue;
-        }
-
-        // Receive data from the connected client
-        ssize_t n = recv(client_fd, request_packet, sizeof(request_packet), MSG_WAITALL);
-        if (n < 0) {
-            perror("recv");
-        } else {
-            
-            printf("Received %zd bytes from client\n", n);
-
-            easy_packet *packet_aaa = easy_packet_create(request_packet);
-
-            uint64_t answer_be = reverse_hashing_function(packet_aaa);
-
-            // Send the 8-byte response
-            if (send(client_fd, &answer_be, sizeof(answer_be), 0) < 0) {
-                perror("send");
-            }
-            close(client_fd);
-        }   
-    }
-    close(client_fd);
-    close(server_fd);
-    
-    return 0;
-    
-}
-*/
