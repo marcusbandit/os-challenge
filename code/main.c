@@ -17,11 +17,21 @@
 #include "lonesha256.h"
 #include "packet.h"
 
-#define THREADS 16
+#define THREADS 4
 #define BACKLOG_SIZE 500
+#define HASH_TABLE_SIZE 16384 // 2^14 plenty of size for only storing correct answers.
+
+typedef struct linked_list_hash_table_entry linked_list_hash_table_entry_t;
+struct linked_list_hash_table_entry {
+    uint8_t hash[32];
+    uint64_t answer;
+
+    linked_list_hash_table_entry_t *next;
+};
+static linked_list_hash_table_entry_t *hash_table[HASH_TABLE_SIZE];
+static pthread_mutex_t hash_table_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 typedef struct client_request client_request_t;
-
 struct client_request {
     int socket;
     uint64_t client_request_index;
@@ -66,6 +76,8 @@ static int server_socket = -1;
 *   EDIT: i think i fixed the bug but still need to refactor it definetely.
 *   Therefore i need to refactor it to more easily find a fix those bugs.
 *   
+*   TODO: 
+*       Linked List Hash Table "ONLY" for succeeded entries.
 */
 
 
@@ -89,6 +101,61 @@ uint64_t client_requests_size() {
         next = next->next;
     }
     return size;
+}
+
+uint16_t hash_mod(const uint8_t hash[32]) {
+    uint32_t remainder = 0;
+
+    for (int i = 0; i < 32; i++) {
+        remainder = (remainder * 256 + hash[i]) % HASH_TABLE_SIZE;
+    }
+
+    return (uint16_t)remainder;
+}
+
+linked_list_hash_table_entry_t *hash_table_read(easy_packet *easy_packet) {
+    uint16_t table_index = hash_mod(easy_packet->hash);
+
+    linked_list_hash_table_entry_t *entry = hash_table[table_index];
+    while (entry != NULL)
+    {   
+        if (memcmp(entry->hash, easy_packet->hash, sizeof(entry->hash)) == 0) {
+            //Case: found a match.
+            return entry;
+        }
+        entry = entry->next;
+    }
+    //Case no match found:
+    return NULL;
+}
+
+void hash_table_add(easy_packet *easy_packet, uint64_t answer) {
+    uint16_t table_index = hash_mod(easy_packet->hash);
+    linked_list_hash_table_entry_t *new_entry = malloc(sizeof(*new_entry));
+    // Case malloc failed, just dont add the entry its fine.
+    if (new_entry == NULL) {
+        return;
+    }
+
+    new_entry->next = NULL;
+    new_entry->answer = answer;
+    memcpy(new_entry->hash, easy_packet->hash, sizeof(new_entry->hash));
+
+    // Case There is no base entry at this index: add one to begin with.
+    if (hash_table[table_index] == NULL) {
+        hash_table[table_index] = new_entry;
+        return;
+    }
+    
+    // find a free spot at chosen table_index.
+    linked_list_hash_table_entry_t *entry = hash_table[table_index]; // not NULL
+    while (entry->next != NULL)
+    {
+        entry = entry->next;
+    }
+
+    // Case unoccupied entry found: Add the new entry.
+    entry->next = new_entry;
 }
 
 // need to ensure this thing handle segments that dont contian the answer later for when i split the package up
@@ -115,6 +182,11 @@ reverse_hashing_result reverse_hashing_function(easy_packet *easy_packet, uint64
             char brute_message[32];
             sprintf(brute_message, "%ld", i);
             printf("success, message is: %s\n", brute_message);
+
+            // Add the successful hash and answer to hash map
+            pthread_mutex_lock(&hash_table_mutex);
+            hash_table_add(easy_packet, i);
+            pthread_mutex_unlock(&hash_table_mutex);
             break;
         }
         // if another thread already succeded we can just stop searching here and let the thread die.
@@ -142,9 +214,35 @@ void* request_worker(void *input) {
     *packet = worker_request->packet;
 
     //printf("Worker created for task index: %ld, for socket: %d\n", worker_request->worker_request_index, worker_request->socket);
+    reverse_hashing_result result;
+    // check if an answer has been found first
 
-    // should change this so we can quit if other worker found first.
-    reverse_hashing_result result = reverse_hashing_function(packet, worker_request->worker_request_index);
+    pthread_mutex_lock(&hash_table_mutex);
+    linked_list_hash_table_entry_t *hash_table_entry = hash_table_read(packet);
+    if (hash_table_entry != NULL) {
+        result.answer = hash_table_entry->answer;
+    }
+    pthread_mutex_unlock(&hash_table_mutex);
+
+    if (hash_table_entry != NULL) { 
+        // Case table entry match found:  
+        pthread_mutex_lock(&client_requests_mutex);   
+        if (current_request_index == worker_request->worker_request_index) {
+            current_request_index++;
+            printf("Found matching entry: %ld\n", result.answer);
+            result.succeeded = true;
+        } else {
+            printf("Found matching entry, on duplicate thread, ignoring: %ld\n", result.answer);
+            result.succeeded = false;
+        }
+        result.answer = htobe64(result.answer);
+        pthread_mutex_unlock(&client_requests_mutex);
+        
+    } else {
+        // should change this so we can quit if other worker found first.
+        printf("No matching table entry found for hash starting with: %d\n", packet->hash[0]);
+        result = reverse_hashing_function(packet, worker_request->worker_request_index);
+    }
 
     if(result.succeeded) {
 
@@ -412,7 +510,7 @@ int main(void) {
                 *packet_aaa = chosen_request->packet;
                 // uint8_t threads = 3
                 uint64_t start = packet_aaa->start; //1
-                uint64_t end = packet_aaa->end; //10
+                uint64_t end = packet_aaa->end; //11
                 uint64_t range = end-start; //10
 
                 // floor division
