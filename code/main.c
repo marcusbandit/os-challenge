@@ -55,7 +55,8 @@ static pthread_mutex_t client_requests_mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t request_changed = PTHREAD_COND_INITIALIZER; // helps the main thread sleep when no new requests are added.
 
 static uint64_t client_request_entries = 0; // for each now request sent by the client we use give it this value and increment it.
-static uint64_t current_request_index = 0;  // managed by the main thread, read by other threads to see if they should end. 
+// Marked volatile so loop optimizations wont stop it from being re-read from memory during the loops its in.
+static volatile uint64_t current_request_index = 0;  // managed by the main thread, read by other threads to see if they should end. 
 
 static uint64_t running_request_index; // only ever accessed in main thread so doesnt need mutex stuff.
 enum RequestStatus {
