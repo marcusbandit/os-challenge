@@ -167,7 +167,7 @@ reverse_hashing_result reverse_hashing_function(easy_packet *easy_packet, uint64
 
     // if start is set to 0, it breaks, it appears to be the provided packet senders fault.
     //printf("start is: %" PRIu64 ", end is: %" PRIu64 "\n", easy_packet->start, easy_packet->end);
-    fflush(stdout);
+    //fflush(stdout);
 
     for (uint64_t i = easy_packet->start; i < easy_packet->end; i++) {
         uint8_t brute_hash[32];
@@ -182,7 +182,7 @@ reverse_hashing_result reverse_hashing_function(easy_packet *easy_packet, uint64
             pthread_mutex_unlock(&client_requests_mutex);
             char brute_message[32];
             sprintf(brute_message, "%ld", i);
-            printf("success, message is: %s\n", brute_message);
+            //printf("success, message is: %s\n", brute_message);
 
             // Add the successful hash and answer to hash map
             pthread_mutex_lock(&hash_table_mutex);
@@ -230,10 +230,10 @@ void* request_worker(void *input) {
         pthread_mutex_lock(&client_requests_mutex);   
         if (current_request_index == worker_request->worker_request_index) {
             current_request_index++;
-            printf("Found matching entry: %ld\n", result.answer);
+            //printf("Found matching entry: %ld\n", result.answer);
             result.succeeded = true;
         } else {
-            printf("Found matching entry, on duplicate thread, ignoring: %ld\n", result.answer);
+            //printf("Found matching entry, on duplicate thread, ignoring: %ld\n", result.answer);
             result.succeeded = false;
         }
         result.answer = htobe64(result.answer);
@@ -241,7 +241,7 @@ void* request_worker(void *input) {
         
     } else {
         // should change this so we can quit if other worker found first.
-        printf("No matching table entry found for hash starting with: %d\n", packet->hash[0]);
+        //printf("No matching table entry found for hash starting with: %d\n", packet->hash[0]);
         result = reverse_hashing_function(packet, worker_request->worker_request_index);
     }
 
@@ -338,7 +338,7 @@ void* persistent_connection_handler(void *input) {
             new_request->next = NULL;
 
             // add the new request to the linked list, SHOULD INSERT BASED ON PRIORITY
-            printf("client_requests_size before adding new request: %ld\n", client_requests_size());
+            //printf("client_requests_size before adding new request: %ld\n", client_requests_size());
             client_request_t *next = client_requests;
             client_request_t *prev = NULL;
             
@@ -360,7 +360,7 @@ void* persistent_connection_handler(void *input) {
                 prev->next = new_request;
             }
 
-            printf("client_requests_size after adding new request: %ld\n", client_requests_size());
+            //printf("client_requests_size after adding new request: %ld\n", client_requests_size());
             pthread_cond_signal(&request_changed);  
             pthread_mutex_unlock(&client_requests_mutex);
             //printf("we successfully stored the packet in the linked list.\n");
@@ -383,7 +383,7 @@ int main(int argc, char *argv[]) {
         port = atoi(argv[1]);
     }  
     if (argc > 2) {
-        printf("Invalid Argument Count, use: ./server <port> or ./server\n");
+        //printf("Invalid Argument Count, use: ./server <port> or ./server\n");
         return 1;
     }
     // handle custom shutdown logic rerouting.   
@@ -397,8 +397,8 @@ int main(int argc, char *argv[]) {
     }
     */
 
-    printf("Main started, PID is: %d\n",getpid());
-    printf("Thread configuration: %d\n", THREADS);
+    //printf("Main started, PID is: %d\n",getpid());
+    //printf("Thread configuration: %d\n", THREADS);
     fflush(stdout);
 
     // AF_INET = IPv4
@@ -460,7 +460,7 @@ int main(int argc, char *argv[]) {
         if(active_request == FINISHED) {
             // find the last completed request if it exists, then remove it.
             // note that current_request_index is incremented after the request finishes. so ast request is (current_request_index - 1)
-            printf("client_requests_size before removing last request: %ld\n", client_requests_size());
+            //printf("client_requests_size before removing last request: %ld\n", client_requests_size());
             if (current_request_index != 0) {
                 client_request_t *last_request = NULL;
                 client_request_t *next = NULL;
@@ -490,7 +490,7 @@ int main(int argc, char *argv[]) {
                     }
                 }
             }
-            printf("client_requests_size after removing last request: %ld\n", client_requests_size());
+            //printf("client_requests_size after removing last request: %ld\n", client_requests_size());
             active_request = READY;
         }
 
