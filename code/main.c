@@ -17,7 +17,7 @@
 #include "lonesha256.h"
 #include "packet.h"
 
-#define THREADS 4
+#define THREADS 8
 #define BACKLOG_SIZE 500
 #define HASH_TABLE_SIZE 16384 // 2^14 plenty of size for only storing correct answers.
 
@@ -377,7 +377,15 @@ void* persistent_connection_handler(void *input) {
 }
 
 // New and hopefully final main
-int main(void) {  
+int main(int argc, char *argv[]) {
+    int port = 5003;
+    if (argc == 2) {
+        port = atoi(argv[1]);
+    }  
+    if (argc > 2) {
+        printf("Invalid Argument Count, use: ./server <port> or ./server\n");
+        return 1;
+    }
     // handle custom shutdown logic rerouting.   
     /*struct sigaction sa = {0};
     sa.sa_handler = handle_signal;
@@ -404,7 +412,7 @@ int main(void) {
     
     struct sockaddr_in addr = {0};
     addr.sin_family = AF_INET;
-    addr.sin_port = htons(5003); // Hardcoded port for the client
+    addr.sin_port = htons(port);
     addr.sin_addr.s_addr = htonl(INADDR_ANY);
 
 

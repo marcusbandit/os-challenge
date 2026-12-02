@@ -8,12 +8,12 @@ SOURCES = $(wildcard code/*.c)
 OBJECTS = $(SOURCES:.c=.o)
 
 program: $(OBJECTS)
-	gcc $(OBJECTS) -o program
+	gcc $(OBJECTS) -o server
 
 clean:
-	rm -f $(OBJECTS) program
+	rm -f $(OBJECTS) server
 build: 
 	make clean
 	make program
 run: 
-	./program
+	./server 5003
