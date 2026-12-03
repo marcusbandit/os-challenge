@@ -1,3 +1,5 @@
+A seperate Markdown file for Marcus branch can be found in the main branch:
+
 The "code" folder contains server specific C files.
 The "hearders" folder conais heards for the code used in the server.
 
